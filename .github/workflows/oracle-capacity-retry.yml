@@ -1,0 +1,127 @@
+name: Oracle Always Free capacity retry
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reelforge-oracle-capacity-retry
+  cancel-in-progress: false
+
+jobs:
+  launch-worker:
+    name: Retry the approved A1 launch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OCI_CLI_REGION: il-jerusalem-1
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "true"
+      OCI_TENANCY_OCID: ocid1.tenancy.oc1..aaaaaaaaqyu5vi3louh6nnleaxf7j7kptkugg6ifvjcmcd3jedrdoeenrzfa
+      OCI_USER_OCID: ocid1.user.oc1..aaaaaaaa65ob2btnb2g3v4vl5hulnqr4o5j5s4f2jnf5tu6phpgr4vhdloyq
+      OCI_SUBNET_OCID: ocid1.subnet.oc1.il-jerusalem-1.aaaaaaaadzquoebcy24jjkmhrk4xbtptwkaqe7ngbgtvy4kgi3ancsbs6dva
+      OCI_WORKER_NAME: reelforge-cpu-worker
+    steps:
+      - name: Install pinned OCI CLI
+        run: python3 -m pip install --disable-pip-version-check --no-input 'oci-cli==3.98.0'
+
+      - name: Configure the signing key
+        env:
+          OCI_API_KEY_PEM: ${{ secrets.OCI_API_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          test -n "$OCI_API_KEY_PEM" || { echo "::error::Missing repository secret OCI_API_KEY_PEM"; exit 1; }
+          mkdir -p "$HOME/.oci"
+          chmod 700 "$HOME/.oci"
+          printf '%s\n' "$OCI_API_KEY_PEM" > "$HOME/.oci/reelforge_api_key.pem"
+          chmod 600 "$HOME/.oci/reelforge_api_key.pem"
+          fingerprint="$(openssl rsa -pubout -in "$HOME/.oci/reelforge_api_key.pem" -outform DER 2>/dev/null | openssl md5 -c | awk '{print $NF}')"
+          cat > "$HOME/.oci/config" <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$fingerprint
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_CLI_REGION
+          key_file=$HOME/.oci/reelforge_api_key.pem
+          EOF
+          chmod 600 "$HOME/.oci/config"
+          mkdir -p "$HOME/.ssh"
+          cat > "$HOME/.ssh/reelforge_worker.pub" <<'EOF'
+          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDHCqOBoHhK5M0F8HPcPbqIl+yvDrJT0q793Subw/aDD reelforge-oracle-worker
+          EOF
+
+      - name: Check existing worker and retry Always Free capacity
+        run: |
+          set -euo pipefail
+          summary="$GITHUB_STEP_SUMMARY"
+          echo "Checking only the approved Jerusalem A1 worker." >> "$summary"
+
+          oci iam availability-domain list --compartment-id "$OCI_TENANCY_OCID" --output json > "$RUNNER_TEMP/ads.json"
+          ad="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; print(d[0]["name"] if len(d)==1 else "")' "$RUNNER_TEMP/ads.json")"
+          test -n "$ad" || { echo "::error::Expected the single approved home-region availability domain."; exit 1; }
+
+          oci compute instance list --compartment-id "$OCI_TENANCY_OCID" --all --output json > "$RUNNER_TEMP/instances.json"
+          existing="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; xs=[x for x in d if x.get("display-name")=="reelforge-cpu-worker" and x.get("lifecycle-state")!="TERMINATED"]; print(xs[0].get("id","") if xs else "")' "$RUNNER_TEMP/instances.json")"
+          if [ -n "$existing" ]; then
+            echo "Skipped: worker already exists ($existing)." >> "$summary"
+            exit 0
+          fi
+
+          oci compute image list --compartment-id "$OCI_TENANCY_OCID" --operating-system "Oracle Linux" --operating-system-version "9" --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --limit 10 --output json > "$RUNNER_TEMP/images.json"
+          image="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; xs=[x for x in d if x.get("lifecycle-state")=="AVAILABLE"]; print(xs[0].get("id","") if xs else "")' "$RUNNER_TEMP/images.json")"
+          test -n "$image" || { echo "::error::No compatible Oracle Linux 9 A1 image was returned."; exit 1; }
+
+          launch() {
+            local ocpus="$1"
+            local memory="$2"
+            local log="$RUNNER_TEMP/launch-${ocpus}.log"
+            local shape_config
+            shape_config="$(printf '{"ocpus":%s,"memoryInGBs":%s}' "$ocpus" "$memory")"
+            if oci compute instance launch \
+              --availability-domain "$ad" \
+              --compartment-id "$OCI_TENANCY_OCID" \
+              --display-name "$OCI_WORKER_NAME" \
+              --shape VM.Standard.A1.Flex \
+              --shape-config "$shape_config" \
+              --image-id "$image" \
+              --subnet-id "$OCI_SUBNET_OCID" \
+              --assign-public-ip true \
+              --ssh-authorized-keys-file "$HOME/.ssh/reelforge_worker.pub" \
+              --freeform-tags '{"ManagedBy":"reelforge-capacity-retry","CostPolicy":"always-free-only"}' \
+              --wait-for-state RUNNING \
+              --max-wait-seconds 300 \
+              --query 'data.id' --raw-output > "$RUNNER_TEMP/instance-id" 2> "$log"; then
+              local instance_id
+              instance_id="$(cat "$RUNNER_TEMP/instance-id")"
+              echo "Launched: $instance_id (A1, ${ocpus} OCPU/${memory} GB; Always Free only)." >> "$summary"
+              return 0
+            fi
+            if grep -Eiq 'out of capacity|not enough capacity|capacity.*unavailable' "$log"; then
+              echo "A1 capacity unavailable at ${ocpus} OCPU/${memory} GB." >> "$summary"
+              return 10
+            fi
+            echo "::error::OCI launch failed for approved A1 size ${ocpus}/${memory}; see this step's short error output."
+            tail -n 8 "$log"
+            return 1
+          }
+
+          set +e
+          launch 2 12
+          result=$?
+          set -e
+          if [ "$result" -eq 0 ]; then exit 0; fi
+          if [ "$result" -ne 10 ]; then exit "$result"; fi
+
+          set +e
+          launch 1 6
+          result=$?
+          set -e
+          if [ "$result" -eq 0 ]; then exit 0; fi
+          if [ "$result" -eq 10 ]; then
+            echo "No approved Always Free A1 capacity yet; the next scheduled check will retry." >> "$summary"
+            exit 0
+          fi
+          exit "$result"
