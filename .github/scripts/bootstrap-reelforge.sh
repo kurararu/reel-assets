@@ -16,7 +16,7 @@ chown -R "$owner":"$(id -gn "$owner")" /opt/reelforge
 runuser -u "$owner" -- python3.11 -m venv /opt/reelforge/venv
 runuser -u "$owner" -- /opt/reelforge/venv/bin/pip install --upgrade 'pip<26'
 runuser -u "$owner" -- /opt/reelforge/venv/bin/pip install 'numpy==2.2.6' 'opencv-python-headless==4.11.0.86' 'Pillow==11.2.1' 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'av==17.0.0' 'piper-tts==1.3.0' 'kokoro-onnx==0.4.9' 'soundfile==0.13.1'
-ffmpeg -version | head -1
+ffmpeg -version >/dev/null
 /opt/reelforge/venv/bin/python -c 'import cv2, ctranslate2, faster_whisper, av, kokoro_onnx, soundfile; print("ARM media dependencies OK")'
 test -x /opt/reelforge/venv/bin/piper
 touch /opt/reelforge/runtime-ready
