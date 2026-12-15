@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oracle-capacity-retry.yml']
 
 permissions:
   contents: read
