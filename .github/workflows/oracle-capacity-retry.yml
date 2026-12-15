@@ -53,6 +53,15 @@ jobs:
           ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDHCqOBoHhK5M0F8HPcPbqIl+yvDrJT0q793Subw/aDD reelforge-oracle-worker
           EOF
 
+      - name: Fetch bootstrap and allocation guard from this revision
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/.github/scripts"
+          curl --fail --silent --show-error --location "$base/bootstrap-reelforge.sh" -o "$RUNNER_TEMP/bootstrap.sh"
+          curl --fail --silent --show-error --location "$base/check-reelforge-free-capacity.py" -o "$RUNNER_TEMP/check-free.py"
+          bash -n "$RUNNER_TEMP/bootstrap.sh"
+          python3 -m py_compile "$RUNNER_TEMP/check-free.py"
+
       - name: Check existing worker and retry Always Free capacity
         run: |
           set -euo pipefail
@@ -69,6 +78,8 @@ jobs:
             echo "Skipped: worker already exists ($existing)." >> "$summary"
             exit 0
           fi
+
+          python3 "$RUNNER_TEMP/check-free.py" "$ad"
 
           oci compute image list --compartment-id "$OCI_TENANCY_OCID" --operating-system "Oracle Linux" --operating-system-version "9" --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --limit 10 --output json > "$RUNNER_TEMP/images.json"
           image="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; xs=[x for x in d if x.get("lifecycle-state")=="AVAILABLE"]; print(xs[0].get("id","") if xs else "")' "$RUNNER_TEMP/images.json")"
@@ -89,6 +100,8 @@ jobs:
               --image-id "$image" \
               --subnet-id "$OCI_SUBNET_OCID" \
               --assign-public-ip true \
+              --boot-volume-size-in-gbs 50 \
+              --user-data-file "$RUNNER_TEMP/bootstrap.sh" \
               --ssh-authorized-keys-file "$HOME/.ssh/reelforge_worker.pub" \
               --freeform-tags '{"ManagedBy":"reelforge-capacity-retry","CostPolicy":"always-free-only"}' \
               --wait-for-state RUNNING \
@@ -125,3 +138,4 @@ jobs:
             exit 0
           fi
           exit "$result"
+
