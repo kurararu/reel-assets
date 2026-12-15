@@ -26,7 +26,11 @@ jobs:
       OCI_WORKER_NAME: reelforge-cpu-worker
     steps:
       - name: Install pinned OCI CLI
-        run: python3 -m pip install --disable-pip-version-check --no-input 'oci-cli==3.98.0'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/oci-venv"
+          "$RUNNER_TEMP/oci-venv/bin/python" -m pip install --disable-pip-version-check --no-input 'oci-cli==3.98.0'
+          echo "$RUNNER_TEMP/oci-venv/bin" >> "$GITHUB_PATH"
 
       - name: Configure the signing key
         env:
